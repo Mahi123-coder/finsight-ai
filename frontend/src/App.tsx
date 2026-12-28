@@ -91,7 +91,7 @@ function AgentThinking({ agent }: { agent: boolean }) {
   );
 }
 
-const API_BASE_URL = "http://127.0.0.1:8001";
+const API_BASE_URL = "https://finsight-ai-backend-utb0.onrender.com";
 
 interface FinancialDocument {
   id: number;
