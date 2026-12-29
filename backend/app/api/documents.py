@@ -3,6 +3,7 @@ import os
 import re
 import uuid
 import shutil
+import time
 import fitz
 
 from pathlib import Path
@@ -84,16 +85,22 @@ def upload_document(
             detail="Only PDF files are allowed."
         )
 
+    upload_started = time.perf_counter()
+
     unique_filename = f"{uuid.uuid4()}.pdf"
     file_path = UPLOAD_DIR / unique_filename
 
     try:
 
+        file_save_started = time.perf_counter()
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
+        file_save_time = time.perf_counter() - file_save_started
 
         extracted_text = ""
         all_chunks = []
+        extraction_time = 0.0
+        chunking_time = 0.0
 
         with fitz.open(file_path) as pdf_document:
 
@@ -101,16 +108,25 @@ def upload_document(
 
             for page_number, page in enumerate(pdf_document, start=1):
 
+                stage_started = time.perf_counter()
                 page_text = page.get_text()
+                extraction_time += time.perf_counter() - stage_started
 
                 extracted_text += page_text + "\n"
 
+                stage_started = time.perf_counter()
                 page_chunks = split_text_into_chunks(
                     text=page_text,
                     page_number=page_number
                 )
+                chunking_time += time.perf_counter() - stage_started
 
                 all_chunks.extend(page_chunks)
+
+        print(f"[UPLOAD TIMING] File save: {file_save_time:.2f}s", flush=True)
+        print(f"[UPLOAD TIMING] PDF text extraction: {extraction_time:.2f}s", flush=True)
+        print(f"[UPLOAD TIMING] Text chunking: {chunking_time:.2f}s", flush=True)
+        print(f"[UPLOAD TIMING] Chunks created: {len(all_chunks)}", flush=True)
 
         # Detect the reporting year from the actual PDF.
 
@@ -131,6 +147,8 @@ def upload_document(
         print("Final fiscal year:", actual_fiscal_year)
         print("Pages:", page_count)
         print("=====================================\n")
+
+        database_insert_started = time.perf_counter()
 
         new_document = FinancialDocument(
             filename=file.filename,
@@ -156,15 +174,41 @@ def upload_document(
 
             db.add(new_chunk)
 
+        # Flush chunk inserts now so their database cost is measured separately
+        # from embedding generation and Qdrant vector insertion.
+        db.flush()
+        database_insert_time = time.perf_counter() - database_insert_started
+        print(
+            f"[UPLOAD TIMING] PostgreSQL document/chunk inserts: "
+            f"{database_insert_time:.2f}s",
+            flush=True
+        )
+
+        qdrant_time = 0.0
         if all_chunks:
+
+            qdrant_started = time.perf_counter()
 
             store_chunks(
                 chunks=all_chunks,
                 document_id=new_document.id
             )
 
+            qdrant_time = time.perf_counter() - qdrant_started
+            print(
+                f"[UPLOAD TIMING] Embedding + Qdrant processing: "
+                f"{qdrant_time:.2f}s",
+                flush=True
+            )
+
+        commit_started = time.perf_counter()
         db.commit()
         db.refresh(new_document)
+        commit_time = time.perf_counter() - commit_started
+
+        total_upload_time = time.perf_counter() - upload_started
+        print(f"[UPLOAD TIMING] PostgreSQL commit/refresh: {commit_time:.2f}s", flush=True)
+        print(f"[UPLOAD TIMING] TOTAL upload endpoint: {total_upload_time:.2f}s", flush=True)
 
         return {
             "message": "Financial document uploaded successfully!",
