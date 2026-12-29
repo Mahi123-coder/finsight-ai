@@ -15,6 +15,8 @@ from app.config import settings
 
 COLLECTION_NAME = "financial_documents"
 
+BATCH_SIZE = 8
+
 
 # Qdrant client connection
 client = QdrantClient(
@@ -24,11 +26,9 @@ client = QdrantClient(
 )
 
 
-# Step 1: Test Qdrant connection
 def test_connection():
     try:
         collections = client.get_collections()
-
         print("Qdrant connected successfully!")
         print(collections)
 
@@ -37,7 +37,6 @@ def test_connection():
         raise
 
 
-# Step 2: Create collection
 def create_collection():
     try:
         if client.collection_exists(COLLECTION_NAME):
@@ -59,7 +58,6 @@ def create_collection():
         raise
 
 
-# Step 3: Generate embeddings and store chunks
 def store_chunks(chunks: list, document_id: int):
 
     if not chunks:
@@ -67,45 +65,71 @@ def store_chunks(chunks: list, document_id: int):
         return
 
     try:
-        points = []
+        total_chunks = len(chunks)
 
-        # Extract text from all chunks
-        texts = [chunk["text"] for chunk in chunks]
+        print(f"Processing {total_chunks} chunks in batches...")
 
-        # Generate embeddings
-        embeddings = generate_embeddings(texts)
+        stored_count = 0
 
-        # Prepare Qdrant points
-        for chunk, embedding in zip(chunks, embeddings):
+        for start in range(0, total_chunks, BATCH_SIZE):
 
-            points.append(
-                PointStruct(
-                    id=str(uuid4()),
-                    vector=embedding,
-                    payload={
-                        "document_id": document_id,
-                        "chunk_index": chunk["chunk_index"],
-                        "page_number": chunk["page_number"],
-                        "text": chunk["text"]
-                    }
-                )
+            batch_chunks = chunks[start:start + BATCH_SIZE]
+
+            texts = [
+                chunk["text"]
+                for chunk in batch_chunks
+            ]
+
+            # Generate embeddings only for this batch.
+            embeddings = generate_embeddings(
+                texts,
+                batch_size=BATCH_SIZE
             )
 
-        # Store points in Qdrant
-        client.upsert(
-            collection_name=COLLECTION_NAME,
-            points=points,
-            timeout=120
-        )
+            points = []
 
-        print(f"Successfully stored {len(points)} chunks!")
+            for chunk, embedding in zip(batch_chunks, embeddings):
+
+                points.append(
+                    PointStruct(
+                        id=str(uuid4()),
+                        vector=embedding,
+                        payload={
+                            "document_id": document_id,
+                            "chunk_index": chunk["chunk_index"],
+                            "page_number": chunk["page_number"],
+                            "text": chunk["text"]
+                        }
+                    )
+                )
+
+            # Upload this batch to Qdrant.
+            client.upsert(
+                collection_name=COLLECTION_NAME,
+                points=points,
+                timeout=120
+            )
+
+            stored_count += len(points)
+
+            print(
+                f"Stored {stored_count}/{total_chunks} chunks"
+            )
+
+            # Release temporary batch references.
+            del texts
+            del embeddings
+            del points
+
+        print(
+            f"Successfully stored {stored_count} chunks!"
+        )
 
     except Exception as e:
         print("Error storing chunks:", e)
         raise
 
 
-# Step 4: Create payload index for document filtering
 def create_payload_index():
     try:
         client.create_payload_index(
