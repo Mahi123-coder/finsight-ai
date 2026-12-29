@@ -18,7 +18,10 @@ COLLECTION_NAME = "financial_documents"
 BATCH_SIZE = 8
 
 
-# Qdrant client connection
+# -----------------------------------------
+# QDRANT CLIENT
+# -----------------------------------------
+
 client = QdrantClient(
     url=settings.QDRANT_URL,
     api_key=settings.QDRANT_API_KEY,
@@ -26,21 +29,48 @@ client = QdrantClient(
 )
 
 
+# -----------------------------------------
+# TEST QDRANT CONNECTION
+# -----------------------------------------
+
 def test_connection():
+
     try:
         collections = client.get_collections()
-        print("Qdrant connected successfully!")
-        print(collections)
+
+        print(
+            "[QDRANT] Connected successfully!",
+            flush=True
+        )
+
+        print(collections, flush=True)
 
     except Exception as e:
-        print("Qdrant connection failed:", e)
+
+        print(
+            "[QDRANT] Connection failed:",
+            str(e),
+            flush=True
+        )
+
         raise
 
 
+# -----------------------------------------
+# CREATE COLLECTION
+# -----------------------------------------
+
 def create_collection():
+
     try:
+
         if client.collection_exists(COLLECTION_NAME):
-            print("Collection already exists!")
+
+            print(
+                "[QDRANT] Collection already exists.",
+                flush=True
+            )
+
             return
 
         client.create_collection(
@@ -51,43 +81,83 @@ def create_collection():
             )
         )
 
-        print("Financial documents collection created!")
+        print(
+            "[QDRANT] Collection created successfully!",
+            flush=True
+        )
 
     except Exception as e:
-        print("Collection creation failed:", e)
+
+        print(
+            "[QDRANT] Collection creation failed:",
+            str(e),
+            flush=True
+        )
+
         raise
 
 
+# -----------------------------------------
+# STORE DOCUMENT CHUNKS
+# -----------------------------------------
 
 def store_chunks(chunks: list, document_id: int):
 
     if not chunks:
-        print("No chunks available to store.")
+
+        print(
+            "[QDRANT] No chunks available.",
+            flush=True
+        )
+
         return
 
+    total_chunks = len(chunks)
+
+    total_batches = (
+        total_chunks + BATCH_SIZE - 1
+    ) // BATCH_SIZE
+
+    print(
+        f"[QDRANT] Processing {total_chunks} chunks "
+        f"in {total_batches} batches.",
+        flush=True
+    )
+
     try:
-        batch_size = 32
-        total_chunks = len(chunks)
 
-        print(f"Processing {total_chunks} chunks in batches...")
+        for start in range(
+            0,
+            total_chunks,
+            BATCH_SIZE
+        ):
 
-        for start in range(0, total_chunks, batch_size):
+            batch = chunks[
+                start:start + BATCH_SIZE
+            ]
 
-            batch = chunks[start:start + batch_size]
+            # Extract only current batch text.
+            texts = [
+                chunk["text"]
+                for chunk in batch
+            ]
 
-            texts = [chunk["text"] for chunk in batch]
-
-            # Generate embeddings only for the current batch
+            # Generate embeddings for current batch.
             embeddings = generate_embeddings(texts)
 
             points = []
 
-            for chunk, embedding in zip(batch, embeddings):
+            for chunk, embedding in zip(
+                batch,
+                embeddings
+            ):
 
                 points.append(
                     PointStruct(
                         id=str(uuid4()),
+
                         vector=embedding,
+
                         payload={
                             "document_id": document_id,
                             "chunk_index": chunk["chunk_index"],
@@ -97,39 +167,76 @@ def store_chunks(chunks: list, document_id: int):
                     )
                 )
 
-            # Upload this batch to Qdrant
+            # Upload current batch to Qdrant.
             client.upsert(
                 collection_name=COLLECTION_NAME,
                 points=points,
+                wait=True,
                 timeout=120
             )
 
-            print(
-                f"Stored {min(start + batch_size, total_chunks)}"
-                f"/{total_chunks} chunks"
+            processed = min(
+                start + len(batch),
+                total_chunks
             )
 
+            print(
+                f"[QDRANT] Batch "
+                f"{(start // BATCH_SIZE) + 1}/{total_batches} "
+                f"completed: {processed}/{total_chunks}",
+                flush=True
+            )
+
+            # Release temporary references.
+            del texts
             del embeddings
             del points
+            del batch
 
-        print(f"Successfully stored all {total_chunks} chunks!")
+        print(
+            f"[QDRANT] Successfully stored "
+            f"{total_chunks} chunks for document "
+            f"{document_id}.",
+            flush=True
+        )
 
     except Exception as e:
-        print("Error storing chunks:", e)
+
+        print(
+            "[QDRANT] Error storing chunks:",
+            str(e),
+            flush=True
+        )
+
         raise
 
 
+# -----------------------------------------
+# CREATE PAYLOAD INDEX
+# -----------------------------------------
 
 def create_payload_index():
+
     try:
+
         client.create_payload_index(
             collection_name=COLLECTION_NAME,
             field_name="document_id",
-            field_schema=PayloadSchemaType.INTEGER
+            field_schema=PayloadSchemaType.INTEGER,
+            wait=True
         )
 
-        print("Document ID payload index created successfully!")
+        print(
+            "[QDRANT] Document ID index created successfully!",
+            flush=True
+        )
 
     except Exception as e:
-        print("Payload index creation failed:", e)
+
+        print(
+            "[QDRANT] Payload index creation failed:",
+            str(e),
+            flush=True
+        )
+
         raise

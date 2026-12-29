@@ -71,6 +71,7 @@ def detect_fiscal_year(pdf_text: str) -> Optional[int]:
 # 1. UPLOAD FINANCIAL DOCUMENT
 # --------------------------------------------------
 
+
 @router.post("/upload")
 def upload_document(
     file: UploadFile = File(...),
@@ -78,7 +79,6 @@ def upload_document(
     fiscal_year: Optional[int] = Form(None),
     db: Session = Depends(get_db)
 ):
-
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=400,
@@ -90,49 +90,57 @@ def upload_document(
     unique_filename = f"{uuid.uuid4()}.pdf"
     file_path = UPLOAD_DIR / unique_filename
 
-    try:
+    # Process embeddings in small batches to control RAM.
+    BATCH_SIZE = 16
 
-        file_save_started = time.perf_counter()
+    try:
+        # -----------------------------------------
+        # 1. SAVE PDF
+        # -----------------------------------------
+
+        stage_started = time.perf_counter()
+
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-        file_save_time = time.perf_counter() - file_save_started
 
-        extracted_text = ""
-        all_chunks = []
-        extraction_time = 0.0
-        chunking_time = 0.0
+        print(
+            f"[UPLOAD] File saved in "
+            f"{time.perf_counter() - stage_started:.2f}s",
+            flush=True
+        )
+
+        # -----------------------------------------
+        # 2. EXTRACT PDF TEXT
+        # -----------------------------------------
+
+        extraction_started = time.perf_counter()
+
+        text_parts = []
 
         with fitz.open(file_path) as pdf_document:
-
             page_count = len(pdf_document)
 
-            for page_number, page in enumerate(pdf_document, start=1):
-
-                stage_started = time.perf_counter()
+            for page in pdf_document:
                 page_text = page.get_text()
-                extraction_time += time.perf_counter() - stage_started
+                text_parts.append(page_text)
 
-                extracted_text += page_text + "\n"
+        extracted_text = "\n".join(text_parts)
 
-                stage_started = time.perf_counter()
-                page_chunks = split_text_into_chunks(
-                    text=page_text,
-                    page_number=page_number
-                )
-                chunking_time += time.perf_counter() - stage_started
+        del text_parts
 
-                all_chunks.extend(page_chunks)
+        extraction_time = time.perf_counter() - extraction_started
 
-        print(f"[UPLOAD TIMING] File save: {file_save_time:.2f}s", flush=True)
-        print(f"[UPLOAD TIMING] PDF text extraction: {extraction_time:.2f}s", flush=True)
-        print(f"[UPLOAD TIMING] Text chunking: {chunking_time:.2f}s", flush=True)
-        print(f"[UPLOAD TIMING] Chunks created: {len(all_chunks)}", flush=True)
+        print(
+            f"[UPLOAD] Extracted {page_count} pages "
+            f"in {extraction_time:.2f}s",
+            flush=True
+        )
 
-        # Detect the reporting year from the actual PDF.
+        # -----------------------------------------
+        # 3. DETECT FISCAL YEAR
+        # -----------------------------------------
 
         detected_year = detect_fiscal_year(extracted_text)
-
-        # Prefer the year found in the PDF over a frontend default.
 
         actual_fiscal_year = (
             detected_year
@@ -148,7 +156,9 @@ def upload_document(
         print("Pages:", page_count)
         print("=====================================\n")
 
-        database_insert_started = time.perf_counter()
+        # -----------------------------------------
+        # 4. CREATE DATABASE DOCUMENT RECORD
+        # -----------------------------------------
 
         new_document = FinancialDocument(
             filename=file.filename,
@@ -163,52 +173,142 @@ def upload_document(
         db.add(new_document)
         db.flush()
 
-        for chunk in all_chunks:
+        document_id = new_document.id
 
-            new_chunk = DocumentChunk(
-                document_id=new_document.id,
-                chunk_index=chunk["chunk_index"],
-                page_number=chunk["page_number"],
-                text=chunk["text"]
-            )
-
-            db.add(new_chunk)
-
-        # Flush chunk inserts now so their database cost is measured separately
-        # from embedding generation and Qdrant vector insertion.
-        db.flush()
-        database_insert_time = time.perf_counter() - database_insert_started
         print(
-            f"[UPLOAD TIMING] PostgreSQL document/chunk inserts: "
-            f"{database_insert_time:.2f}s",
+            f"[UPLOAD] Document database record created: {document_id}",
             flush=True
         )
 
-        qdrant_time = 0.0
-        if all_chunks:
+        # -----------------------------------------
+        # 5. PROCESS PDF IN SMALL BATCHES
+        # -----------------------------------------
 
-            qdrant_started = time.perf_counter()
+        total_chunks = 0
+        total_batches = 0
 
+        chunk_batch = []
+
+        chunk_started = time.perf_counter()
+
+        def process_batch(batch):
+
+            nonlocal total_chunks, total_batches
+
+            if not batch:
+                return
+
+            # Save chunks in PostgreSQL.
+            database_chunks = [
+                DocumentChunk(
+                    document_id=document_id,
+                    chunk_index=chunk["chunk_index"],
+                    page_number=chunk["page_number"],
+                    text=chunk["text"]
+                )
+                for chunk in batch
+            ]
+
+            db.add_all(database_chunks)
+            db.flush()
+
+            # Generate embeddings and save vectors to Qdrant.
             store_chunks(
-                chunks=all_chunks,
-                document_id=new_document.id
+                chunks=batch,
+                document_id=document_id
             )
 
-            qdrant_time = time.perf_counter() - qdrant_started
+            total_chunks += len(batch)
+            total_batches += 1
+
             print(
-                f"[UPLOAD TIMING] Embedding + Qdrant processing: "
-                f"{qdrant_time:.2f}s",
+                f"[UPLOAD] Batch {total_batches} completed. "
+                f"Chunks processed: {total_chunks}",
                 flush=True
             )
 
+        # Reopen PDF instead of retaining all chunks in memory.
+        with fitz.open(file_path) as pdf_document:
+
+            for page_number, page in enumerate(
+                pdf_document,
+                start=1
+            ):
+
+                page_text = page.get_text()
+
+                page_chunks = split_text_into_chunks(
+                    text=page_text,
+                    page_number=page_number
+                )
+
+                del page_text
+
+                for chunk in page_chunks:
+
+                    chunk_batch.append(chunk)
+
+                    if len(chunk_batch) >= BATCH_SIZE:
+
+                        process_batch(chunk_batch)
+
+                        chunk_batch = []
+
+                del page_chunks
+
+        # Process remaining chunks.
+        if chunk_batch:
+            process_batch(chunk_batch)
+            chunk_batch = []
+
+        chunk_processing_time = (
+            time.perf_counter() - chunk_started
+        )
+
+        print(
+            f"[UPLOAD] Total chunks: {total_chunks}",
+            flush=True
+        )
+
+        print(
+            f"[UPLOAD] Total batches: {total_batches}",
+            flush=True
+        )
+
+        print(
+            f"[UPLOAD] Chunk processing time: "
+            f"{chunk_processing_time:.2f}s",
+            flush=True
+        )
+
+        # -----------------------------------------
+        # 6. COMMIT DATABASE TRANSACTION
+        # -----------------------------------------
+
         commit_started = time.perf_counter()
+
         db.commit()
         db.refresh(new_document)
+
         commit_time = time.perf_counter() - commit_started
 
-        total_upload_time = time.perf_counter() - upload_started
-        print(f"[UPLOAD TIMING] PostgreSQL commit/refresh: {commit_time:.2f}s", flush=True)
-        print(f"[UPLOAD TIMING] TOTAL upload endpoint: {total_upload_time:.2f}s", flush=True)
+        total_upload_time = (
+            time.perf_counter() - upload_started
+        )
+
+        print(
+            f"[UPLOAD] Database commit: {commit_time:.2f}s",
+            flush=True
+        )
+
+        print(
+            f"[UPLOAD] TOTAL TIME: {total_upload_time:.2f}s",
+            flush=True
+        )
+
+        # -----------------------------------------
+        # 7. RETURN RESPONSE
+        # -----------------------------------------
 
         return {
             "message": "Financial document uploaded successfully!",
@@ -219,14 +319,20 @@ def upload_document(
             "detected_fiscal_year": detected_year,
             "page_count": new_document.page_count,
             "extracted_characters": len(extracted_text),
-            "total_chunks": len(all_chunks),
-            "qdrant_indexed_chunks": len(all_chunks),
+            "total_chunks": total_chunks,
+            "qdrant_indexed_chunks": total_chunks,
+            "total_batches": total_batches,
             "status": new_document.status
         }
 
     except Exception as e:
 
         db.rollback()
+
+        print(
+            f"[UPLOAD ERROR] {str(e)}",
+            flush=True
+        )
 
         if file_path.exists():
             os.remove(file_path)
@@ -238,7 +344,6 @@ def upload_document(
 
     finally:
         file.file.close()
-
 
 # --------------------------------------------------
 # 2. GET ALL UPLOADED DOCUMENTS
