@@ -58,6 +58,7 @@ def create_collection():
         raise
 
 
+
 def store_chunks(chunks: list, document_id: int):
 
     if not chunks:
@@ -65,30 +66,23 @@ def store_chunks(chunks: list, document_id: int):
         return
 
     try:
+        batch_size = 32
         total_chunks = len(chunks)
 
         print(f"Processing {total_chunks} chunks in batches...")
 
-        stored_count = 0
+        for start in range(0, total_chunks, batch_size):
 
-        for start in range(0, total_chunks, BATCH_SIZE):
+            batch = chunks[start:start + batch_size]
 
-            batch_chunks = chunks[start:start + BATCH_SIZE]
+            texts = [chunk["text"] for chunk in batch]
 
-            texts = [
-                chunk["text"]
-                for chunk in batch_chunks
-            ]
-
-            # Generate embeddings only for this batch.
-            embeddings = generate_embeddings(
-                texts,
-                batch_size=BATCH_SIZE
-            )
+            # Generate embeddings only for the current batch
+            embeddings = generate_embeddings(texts)
 
             points = []
 
-            for chunk, embedding in zip(batch_chunks, embeddings):
+            for chunk, embedding in zip(batch, embeddings):
 
                 points.append(
                     PointStruct(
@@ -103,31 +97,27 @@ def store_chunks(chunks: list, document_id: int):
                     )
                 )
 
-            # Upload this batch to Qdrant.
+            # Upload this batch to Qdrant
             client.upsert(
                 collection_name=COLLECTION_NAME,
                 points=points,
                 timeout=120
             )
 
-            stored_count += len(points)
-
             print(
-                f"Stored {stored_count}/{total_chunks} chunks"
+                f"Stored {min(start + batch_size, total_chunks)}"
+                f"/{total_chunks} chunks"
             )
 
-            # Release temporary batch references.
-            del texts
             del embeddings
             del points
 
-        print(
-            f"Successfully stored {stored_count} chunks!"
-        )
+        print(f"Successfully stored all {total_chunks} chunks!")
 
     except Exception as e:
         print("Error storing chunks:", e)
         raise
+
 
 
 def create_payload_index():
