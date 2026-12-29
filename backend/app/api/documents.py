@@ -125,19 +125,17 @@ def upload_document(
 
         extraction_started = time.perf_counter()
 
-        page_texts = []
-        page_count = 0
+        text_parts = []
 
-        with fitz.open(file_path) as pdf_document:
-        page_count = len(pdf_document)
+with fitz.open(file_path) as pdf_document:
+    page_count = len(pdf_document)
 
-        for page_number, page in enumerate(pdf_document, start=1):
+    for page in pdf_document:
         page_text = page.get_text()
-        page_texts.append(page_text)
+        text_parts.append(page_text)
 
-        extracted_text = "\n".join(page_texts)
-
-        del page_texts
+extracted_text = "\n".join(text_parts)
+del text_parts
 
         extraction_time = time.perf_counter() - extraction_started
 
