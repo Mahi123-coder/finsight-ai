@@ -1,3 +1,5 @@
+
+import tempfile
 from pathlib import Path
 
 import fitz
@@ -8,6 +10,7 @@ from app.core.database import get_db
 from app.models.document import FinancialDocument
 from app.models.financial_metric import FinancialMetric
 from app.services.risk_analyzer import analyze_financial_risks
+from app.services.r2_storage import download_pdf
 
 
 router = APIRouter(
@@ -33,13 +36,6 @@ def analyze_document_risks(
             detail="Financial document not found.",
         )
 
-    pdf_path = Path(document.file_path)
-    if not pdf_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Original PDF file could not be found.",
-        )
-
     saved_metrics = (
         db.query(FinancialMetric)
         .filter(FinancialMetric.document_id == document_id)
@@ -60,20 +56,32 @@ def analyze_document_risks(
     ]
 
     try:
-        pages = []
-        with fitz.open(pdf_path) as pdf_document:
-            for page_number, page in enumerate(pdf_document, start=1):
-                pages.append({
-                    "page_number": page_number,
-                    "text": page.get_text(),
-                })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "document.pdf"
 
-        result = analyze_financial_risks(
-            pages=pages,
-            company_name=document.company_name,
-            fiscal_year=document.fiscal_year,
-            metrics=metrics_context,
-        )
+            download_pdf(
+                object_key=document.file_path,
+                destination_path=str(pdf_path),
+            )
+
+            pages = []
+
+            with fitz.open(pdf_path) as pdf_document:
+                for page_number, page in enumerate(
+                    pdf_document,
+                    start=1,
+                ):
+                    pages.append({
+                        "page_number": page_number,
+                        "text": page.get_text(),
+                    })
+
+            result = analyze_financial_risks(
+                pages=pages,
+                company_name=document.company_name,
+                fiscal_year=document.fiscal_year,
+                metrics=metrics_context,
+            )
 
         return {
             "document_id": document.id,
@@ -82,7 +90,11 @@ def analyze_document_risks(
         }
 
     except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error))
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        )
+
     except Exception as error:
         raise HTTPException(
             status_code=500,

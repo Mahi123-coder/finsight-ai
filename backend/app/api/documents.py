@@ -4,6 +4,7 @@ import re
 import uuid
 import shutil
 import time
+import tempfile
 import fitz
 
 from pathlib import Path
@@ -18,6 +19,7 @@ from fastapi import (
     HTTPException
 )
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 
 from app.services.financial_insights import generate_financial_insights
@@ -29,6 +31,7 @@ from app.models.financial_metric import FinancialMetric
 from app.services.chunking import split_text_into_chunks
 from app.services.financial_extractor import extract_financial_metrics
 from app.vector_store import store_chunks
+from app.services.r2_storage import upload_pdf, download_pdf, delete_pdf
 
 
 router = APIRouter(
@@ -89,6 +92,8 @@ def upload_document(
 
     unique_filename = f"{uuid.uuid4()}.pdf"
     file_path = UPLOAD_DIR / unique_filename
+    object_key = f"documents/{unique_filename}"
+    r2_uploaded = False
 
     # Process embeddings in small batches to control RAM.
     BATCH_SIZE = 16
@@ -104,10 +109,15 @@ def upload_document(
             shutil.copyfileobj(file.file, buffer)
 
         print(
-            f"[UPLOAD] File saved in "
+            f"[UPLOAD] File saved temporarily in "
             f"{time.perf_counter() - stage_started:.2f}s",
             flush=True
         )
+
+        # Store the original PDF in private Cloudflare R2.
+        upload_pdf(str(file_path), object_key)
+        r2_uploaded = True
+        print(f"[UPLOAD] PDF stored in R2: {object_key}", flush=True)
 
         # -----------------------------------------
         # 2. EXTRACT PDF TEXT
@@ -164,7 +174,7 @@ def upload_document(
             filename=file.filename,
             company_name=company_name,
             fiscal_year=actual_fiscal_year,
-            file_path=str(file_path),
+            file_path=object_key,
             extracted_text=extracted_text,
             page_count=page_count,
             status="processed" if extracted_text.strip() else "uploaded"
@@ -334,6 +344,12 @@ def upload_document(
             flush=True
         )
 
+        if r2_uploaded:
+            try:
+                delete_pdf(object_key)
+            except Exception as cleanup_error:
+                print(f"[UPLOAD CLEANUP ERROR] {cleanup_error}", flush=True)
+
         if file_path.exists():
             os.remove(file_path)
 
@@ -344,6 +360,8 @@ def upload_document(
 
     finally:
         file.file.close()
+        if file_path.exists():
+            os.remove(file_path)
 
 # --------------------------------------------------
 # 2. GET ALL UPLOADED DOCUMENTS
@@ -394,26 +412,21 @@ def extract_document_metrics(
             detail="Financial document not found."
         )
 
-    pdf_path = Path(document.file_path)
-
-    if not pdf_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Original PDF file could not be found."
-        )
-
     try:
 
         pages = []
 
-        with fitz.open(pdf_path) as pdf_document:
+        # Download the private R2 object to a temporary file for PyMuPDF.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "document.pdf"
+            download_pdf(document.file_path, str(pdf_path))
 
-            for page_number, page in enumerate(pdf_document, start=1):
-
-                pages.append({
-                    "page_number": page_number,
-                    "text": page.get_text()
-                })
+            with fitz.open(pdf_path) as pdf_document:
+                for page_number, page in enumerate(pdf_document, start=1):
+                    pages.append({
+                        "page_number": page_number,
+                        "text": page.get_text()
+                    })
 
         # Recheck the actual PDF year before extraction.
 
@@ -656,19 +669,28 @@ def view_document_pdf(
             detail="Financial document not found."
         )
 
-    pdf_path = Path(document.file_path)
+    # FileResponse needs a local file. Download it from private R2 and
+    # remove the temporary copy after the response has been sent.
+    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    temp_path = Path(temp_file.name)
+    temp_file.close()
 
-    if not pdf_path.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail="Original PDF file could not be found."
+    try:
+        download_pdf(document.file_path, str(temp_path))
+
+        return FileResponse(
+            path=str(temp_path),
+            media_type="application/pdf",
+            headers={"Content-Disposition": "inline"},
+            background=BackgroundTask(os.remove, str(temp_path)),
         )
-
-    return FileResponse(
-        path=str(pdf_path),
-        media_type="application/pdf",
-        headers={"Content-Disposition": "inline"}
-    )
+    except Exception as error:
+        if temp_path.exists():
+            os.remove(temp_path)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unable to retrieve PDF from storage: {str(error)}",
+        )
 
 
 # --------------------------------------------------
